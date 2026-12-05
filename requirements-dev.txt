@@ -1,0 +1,4 @@
+# Test-only dependencies; the runtime image uses requirements.txt.
+-r requirements.txt
+pytest==9.2.0
+httpx==0.28.1

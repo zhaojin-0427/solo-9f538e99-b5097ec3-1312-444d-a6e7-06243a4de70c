@@ -213,8 +213,12 @@ def create_order(
             )
 
         cur = conn.execute(
-            "INSERT INTO orders (shift_id, reel_code, offset, created_at) VALUES (?, ?, ?, ?)",
-            (shift_id, reel_code, offset, _now()),
+            """
+            INSERT INTO orders
+                (shift_id, reel_code, offset, created_at, original_shift_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (shift_id, reel_code, offset, _now(), shift_id),
         )
         order_id = int(cur.lastrowid)
 
@@ -349,6 +353,34 @@ def _order_detail(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
     ):
         scans.append(_scan_view(scan))
 
+    handovers = [
+        _handover_view(conn, row)
+        for row in conn.execute(
+            "SELECT * FROM handovers WHERE order_id = ? ORDER BY id", (order_id,)
+        )
+    ]
+
+    # Charges split by the shift that actually paid each pass.  Old debts
+    # stay with the old shift even after the reel moves on.
+    charges_by_shift: dict[int, dict[str, int]] = {}
+    for scan in conn.execute(
+        "SELECT charged_shift_id, COUNT(*) AS loads, SUM(frames_charged) AS frames "
+        "FROM scans WHERE order_id = ? GROUP BY charged_shift_id",
+        (order_id,),
+    ):
+        charges_by_shift[int(scan["charged_shift_id"])] = {
+            "loads": int(scan["loads"]),
+            "frames": int(scan["frames"] or 0),
+        }
+    charges_view = [
+        {
+            "shift": _shift_view(_shift_row(conn, shift_id)),
+            "loads": item["loads"],
+            "frames": item["frames"],
+        }
+        for shift_id, item in sorted(charges_by_shift.items())
+    ]
+
     return {
         "id": order["id"],
         "reel_code": order["reel_code"],
@@ -356,11 +388,42 @@ def _order_detail(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
         "status": order["status"],
         "created_at": order["created_at"],
         "shift": _shift_view(shift),
+        "current_shift_id": order["shift_id"],
+        "original_shift_id": order["original_shift_id"],
+        "handover_count": order["handover_count"],
+        "handed_over": order["handover_count"] > 0,
+        "handovers": handovers,
         "usage": {"loads": order["loads_used"], "frames": order["frames_used"]},
+        "charges_by_shift": charges_view,
         "shots": shot_views,
         "deliverable_shots": deliverable,
         "pending_shots": [s["code"] for s in shot_views if s["status"] != "deliverable"],
         "scans": scans,
+    }
+
+
+def _handover_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    from_shift = _shift_row(conn, row["from_shift_id"])
+    to_shift = _shift_row(conn, row["to_shift_id"])
+    open_scan = None
+    if row["open_scan_id"] is not None:
+        scan = conn.execute(
+            "SELECT * FROM scans WHERE id = ?", (row["open_scan_id"],)
+        ).fetchone()
+        if scan is not None:
+            open_scan = {
+                "scan_id": scan["id"],
+                "seq": scan["seq"],
+                "status_at_handover": scan["status"],
+            }
+    return {
+        "id": row["id"],
+        "reel_code": row["reel_code"],
+        "from_shift": _shift_view(from_shift),
+        "to_shift": _shift_view(to_shift),
+        "open_scan": open_scan,
+        "note": row["note"],
+        "created_at": row["created_at"],
     }
 
 
@@ -372,12 +435,125 @@ def _scan_view(scan: sqlite3.Row) -> dict[str, Any]:
         "pic_range": [scan["pic_start"], scan["pic_end"]],
         "sound_range": [scan["sound_start"], scan["sound_end"]],
         "frames_charged": scan["frames_charged"],
+        # Which shift pays for this pass.  Settled at claim time and frozen,
+        # so a later handover never moves old charges onto the new shift.
+        "charged_shift_id": scan["charged_shift_id"],
         "pic_read_count": scan["pic_read_count"],
         "sound_read_count": scan["sound_read_count"],
         "note": scan["note"],
         "created_at": scan["created_at"],
         "reported_at": scan["reported_at"],
     }
+
+
+# ---------------------------------------------------------------------------
+# reel handover between shifts (接卷)
+# ---------------------------------------------------------------------------
+
+
+def handover_reel(
+    order_id: int,
+    from_shift_id: int,
+    to_shift_id: int,
+    note: str | None,
+) -> dict[str, Any]:
+    """Hand a reel over to the next shift, keeping the original order number.
+
+    Rejections (the original order keeps being processed unchanged):
+      * the order or either shift does not exist;
+      * the order's current shift is not ``from_shift_id`` (交出班次不符);
+      * both shifts are the same one;
+      * the taking-over shift already holds an order for the same reel.
+    An unreported pass does not block the handover: it stays reportable under
+    its original scan id and is still charged to the shift that claimed it.
+    """
+    with db.tx() as conn:
+        order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            raise ApiError(404, "ORDER_NOT_FOUND", f"返扫单 {order_id} 不存在")
+
+        from_shift = _shift_row(conn, from_shift_id)
+        if from_shift is None:
+            raise ApiError(404, "SHIFT_NOT_FOUND", f"交出班次 {from_shift_id} 不存在")
+        to_shift = _shift_row(conn, to_shift_id)
+        if to_shift is None:
+            raise ApiError(404, "SHIFT_NOT_FOUND", f"接手班次 {to_shift_id} 不存在")
+
+        if from_shift_id == to_shift_id:
+            raise ApiError(
+                422,
+                "SAME_SHIFT_HANDOVER",
+                "交出班次与接手班次不能相同",
+                {"shift_id": from_shift_id},
+            )
+
+        if order["shift_id"] != from_shift_id:
+            current = _shift_row(conn, order["shift_id"])
+            raise ApiError(
+                409,
+                "FROM_SHIFT_MISMATCH",
+                "交出班次与这卷的当前班次不符，退回接卷，原单照常办理",
+                {
+                    "order_id": order_id,
+                    "reel_code": order["reel_code"],
+                    "submitted_from_shift_id": from_shift_id,
+                    "current_shift_id": order["shift_id"],
+                    "current_shift_label": current["label"],
+                },
+            )
+
+        clash = conn.execute(
+            "SELECT id FROM orders WHERE shift_id = ? AND reel_code = ? AND id <> ?",
+            (to_shift_id, order["reel_code"], order_id),
+        ).fetchone()
+        if clash:
+            raise ApiError(
+                409,
+                "TAKEOVER_REEL_EXISTS",
+                "接手班已有同卷单，退回接卷，原单照常办理",
+                {
+                    "reel_code": order["reel_code"],
+                    "to_shift_id": to_shift_id,
+                    "existing_order_id": clash["id"],
+                },
+            )
+
+        open_scan = conn.execute(
+            "SELECT * FROM scans WHERE order_id = ? AND status = 'open' ORDER BY seq LIMIT 1",
+            (order_id,),
+        ).fetchone()
+
+        conn.execute(
+            "INSERT INTO handovers "
+            "(order_id, reel_code, from_shift_id, to_shift_id, open_scan_id, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                order_id,
+                order["reel_code"],
+                from_shift_id,
+                to_shift_id,
+                open_scan["id"] if open_scan else None,
+                note,
+                _now(),
+            ),
+        )
+        # Keep the original order number: only its owning shift changes.
+        conn.execute(
+            "UPDATE orders SET shift_id = ?, handover_count = handover_count + 1 WHERE id = ?",
+            (to_shift_id, order_id),
+        )
+
+        result = {
+            "handover": _handover_view(
+                conn,
+                conn.execute(
+                    "SELECT * FROM handovers WHERE order_id = ? ORDER BY id DESC LIMIT 1",
+                    (order_id,),
+                ).fetchone(),
+            ),
+            "order": _order_detail(conn, order_id),
+        }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -572,11 +748,48 @@ def _plan_note(feasible: bool, complete: bool, open_scan: sqlite3.Row | None, pa
 # ---------------------------------------------------------------------------
 
 
-def claim(order_id: int, note: str | None) -> dict[str, Any]:
+def claim(order_id: int, note: str | None, shift_id: int | None = None) -> dict[str, Any]:
     with db.tx() as conn:
         order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
         if order is None:
             raise ApiError(404, "ORDER_NOT_FOUND", f"返扫单 {order_id} 不存在")
+
+        # A handed-over order may only be claimed against its current shift.
+        # The old shift's requests are sent back; an order never handed over
+        # still accepts the original, shift-less request format.
+        if order["handover_count"] > 0:
+            if shift_id is None:
+                raise ApiError(
+                    409,
+                    "CURRENT_SHIFT_REQUIRED",
+                    "该单已交接，领单须填当前班次",
+                    {"order_id": order_id, "current_shift_id": order["shift_id"]},
+                )
+            if shift_id != order["shift_id"]:
+                raise ApiError(
+                    409,
+                    "SHIFT_NOT_CURRENT",
+                    "旧班请求退回：该单当前属于另一个班次",
+                    {
+                        "order_id": order_id,
+                        "submitted_shift_id": shift_id,
+                        "current_shift_id": order["shift_id"],
+                    },
+                )
+        elif shift_id is not None and shift_id != order["shift_id"]:
+            # Never-handed orders still name their owning shift implicitly;
+            # a mismatched explicit value is rejected rather than silently
+            # charging an unrelated shift.
+            raise ApiError(
+                409,
+                "SHIFT_NOT_CURRENT",
+                "所填班次不是该单所属班次",
+                {
+                    "order_id": order_id,
+                    "submitted_shift_id": shift_id,
+                    "current_shift_id": order["shift_id"],
+                },
+            )
 
         open_scan = conn.execute(
             "SELECT * FROM scans WHERE order_id = ? AND status = 'open' ORDER BY seq LIMIT 1",
@@ -626,8 +839,8 @@ def claim(order_id: int, note: str | None) -> dict[str, Any]:
             """
             INSERT INTO scans
                 (order_id, seq, pic_start, pic_end, sound_start, sound_end,
-                 frames_charged, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                 frames_charged, status, charged_shift_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
             """,
             (
                 order_id,
@@ -637,11 +850,14 @@ def claim(order_id: int, note: str | None) -> dict[str, Any]:
                 pic_start + order["offset"],
                 pic_end + order["offset"],
                 frames,
+                shift["id"],
                 _now(),
             ),
         )
         scan_id = int(cur.lastrowid)
-        # Charge the whole segment and one load now; failures are not refunded.
+        # Charge the whole segment and one load now; failures are not
+        # refunded.  The charge lands on whichever shift owns the order at
+        # claim time, and stays there through any later handover.
         conn.execute(
             "UPDATE orders SET loads_used = loads_used + 1, frames_used = frames_used + ? WHERE id = ?",
             (frames, order_id),
@@ -659,7 +875,12 @@ def claim(order_id: int, note: str | None) -> dict[str, Any]:
     return {
         "order_id": order_id,
         "scan": _scan_view(scan),
-        "charged": {"frames": frames, "loads": 1, "note": "领单即扣，失败不退还"},
+        "charged": {
+            "frames": frames,
+            "loads": 1,
+            "shift_id": shift_after["id"],
+            "note": "领单即扣，失败不退还；扣在领成时所属的班",
+        },
         "order_usage": {"loads": order_after["loads_used"], "frames": order_after["frames_used"]},
         "shift_usage": {"loads": shift_after["loads_used"], "frames": shift_after["frames_used"]},
         "shift_remaining": {
@@ -774,7 +995,12 @@ def report_scan(scan_id: int, pic_frames: list[int], sound_frames: list[int], fa
             "seq": scan["seq"],
             "status": status,
             "duplicate": False,
-            "charged": {"frames": scan["frames_charged"], "loads": 1, "refunded": False},
+            "charged": {
+                "frames": scan["frames_charged"],
+                "loads": 1,
+                "refunded": False,
+                "shift_id": scan["charged_shift_id"],
+            },
             "new_reads": {"pic": new_pic, "sound": new_sound},
             "reported_reads": {"pic": len(pic_set), "sound": len(sound_set)},
             "shots": [{"code": s["code"], "status": s["status"]} for s in shots],

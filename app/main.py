@@ -28,12 +28,17 @@ app = FastAPI(
         "`POST /api/orders/{order_id}/plan` 看计划 → "
         "`POST /api/orders/{order_id}/claims` 领一趟 → "
         "`POST /api/scans/{scan_id}/report` 回报，再领下一趟。\n\n"
+        "**接卷（班次交接）**：`POST /api/orders/{order_id}/handover` 填返扫单号、"
+        "交出班次与接手班次；接手班已有同卷单、或交出班次与该卷当前班次不符则退回，"
+        "原单照常办理。沿用原单号，接卷成功即给出接手班可用的单号。\n\n"
         "记账规则：领单即扣全段格数与一次装片，失败不退还；上一趟回报后才能领下一趟；"
-        "同一回报重传只入账一次，同趟改报退回。"
+        "同一回报重传只入账一次，同趟改报退回。每趟记在领成时所属的班，"
+        "旧账不随卷转移；旧趟未报仍凭原趟号回报，重传返回原回执。"
     ),
     openapi_tags=[
         {"name": "班次", "description": "开班时填装片次数和扫描格数的上限"},
         {"name": "返扫单", "description": "录入胶片、镜头格号范围、已读格与固定声画偏移"},
+        {"name": "接卷", "description": "两班交接一卷未扫完的胶片，沿用原单号"},
         {"name": "领单", "description": "按实际读成与余量重排，列扫幅与两项用量"},
         {"name": "回报", "description": "分别填两路读成的格，同一回报幂等"},
     ],
@@ -72,6 +77,19 @@ class OrderIn(BaseModel):
 
 class ClaimIn(BaseModel):
     note: str | None = Field(None, description="装片备注")
+    shift_id: int | None = Field(
+        None,
+        description=(
+            "领单所属班次。交接过的单必填且须为当前班次，旧班请求退回；"
+            "未交接的单可不填，仍按原格式领"
+        ),
+    )
+
+
+class HandoverIn(BaseModel):
+    from_shift_id: int = Field(..., description="交出班次 ID（须与该卷当前班次一致）")
+    to_shift_id: int = Field(..., description="接手班次 ID（该班不能已有同卷单）")
+    note: str | None = Field(None, description="交接备注")
 
 
 class ReportIn(BaseModel):
@@ -112,6 +130,23 @@ def get_order(order_id: int) -> dict[str, Any]:
     return service.get_order(order_id)
 
 
+@app.post(
+    "/api/orders/{order_id}/handover",
+    tags=["接卷"],
+    status_code=201,
+    summary="接卷：把一卷未扫完的胶片交给下一班（沿用原单号）",
+)
+def handover(order_id: int, body: HandoverIn) -> dict[str, Any]:
+    """接手班已有同卷单、或交出班次与该卷当前班次不符时 409 退回，原单照常办理。
+
+    旧趟未报也可以交接：旧趟仍用原趟号回报，重传返回原回执；接卷成功后
+    返回的 `order.id` 就是接手班可继续使用的单号。
+    """
+    return service.handover_reel(
+        order_id, body.from_shift_id, body.to_shift_id, body.note
+    )
+
+
 @app.get("/api/orders/{order_id}/plan", tags=["领单"], summary="重排并列出各趟扫幅与两项用量")
 def get_plan(order_id: int) -> dict[str, Any]:
     return service.get_plan(order_id)
@@ -119,8 +154,16 @@ def get_plan(order_id: int) -> dict[str, Any]:
 
 @app.post("/api/orders/{order_id}/claims", tags=["领单"], status_code=201, summary="领一趟")
 def claim(order_id: int, body: ClaimIn | None = None) -> dict[str, Any]:
-    """按计划取最早一趟；立即扣全段格数与一次装片。上一趟未回报则 409。"""
-    return service.claim(order_id, body.note if body else None)
+    """按计划取最早一趟；立即扣全段格数与一次装片。上一趟未回报则 409。
+
+    交接过的单须在 body 里填当前班次 `shift_id`，旧班请求 409 退回；
+    未交接的单 body 可只装备注或留空，按原格式办理。
+    """
+    return service.claim(
+        order_id,
+        body.note if body else None,
+        body.shift_id if body else None,
+    )
 
 
 @app.get("/api/scans/{scan_id}", tags=["回报"], summary="查一趟")
