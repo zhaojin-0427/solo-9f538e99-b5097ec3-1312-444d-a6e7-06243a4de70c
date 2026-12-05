@@ -1,0 +1,14 @@
+services:
+  scan-service:
+    build: .
+    image: sound-film-rescan:latest
+    ports:
+      - "8000:8000"
+    environment:
+      SCAN_DB_PATH: /data/scan.db
+    volumes:
+      - scan-data:/data
+    restart: unless-stopped
+
+volumes:
+  scan-data:
